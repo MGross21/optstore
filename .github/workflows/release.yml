@@ -1,0 +1,46 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-26
+            target: aarch64-darwin
+          - runner: macos-15-intel
+            target: x86_64-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          name="optstore-${{ matrix.target }}"
+          tar -C target/release -czf "$name.tar.gz" optstore
+          shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: optstore-${{ matrix.target }}
+          path: optstore-${{ matrix.target }}.tar.gz*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes optstore-*
