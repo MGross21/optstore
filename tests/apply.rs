@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use optstore::apply::{self, Manifest, Options};
+use optstore::apply::{self, Manifest, Mode, Options};
 use optstore::nixbase32;
 use optstore::path::StorePath;
 use optstore::profile::Profiles;
@@ -50,7 +50,7 @@ fn chmod_tree(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn manifest(files: &str) -> Manifest {
+fn manifest_with(files: &str, shell: &str) -> Manifest {
     let json = format!(
         r#"{{
           "packages": ["/nix/store/{HELLO}"],
@@ -58,26 +58,37 @@ fn manifest(files: &str) -> Manifest {
             {{ "path": "/nix/store/{HELLO}", "destination": "/bin/hello", "text": "echo hi", "executable": true }},
             {{ "path": "/nix/store/{ZSHRC}", "destination": "", "text": "PATH=/nix/store/{HELLO}/bin" }}
           ],
-          "files": {files}
+          "files": {files},
+          "shell": {shell}
         }}"#
     );
-    serde_json::from_str(&json).unwrap()
+    Manifest::parse(json).unwrap()
 }
 
-fn run(env: &Env, m: &Manifest) -> (Store, Profiles) {
+fn manifest(files: &str) -> Manifest {
+    manifest_with(files, "{}")
+}
+
+fn options(env: &Env) -> Options {
+    let mut opts = Options::new(env.dir.join("home"));
+    opts.brew = false;
+    opts.macos = false;
+    opts
+}
+
+fn run_with(env: &Env, m: &Manifest, opts: &Options) -> (Store, Profiles) {
     let store = Store::open(&env.store).unwrap();
     let state = env.dir.join("state");
     let profiles = Profiles::open(&state).unwrap();
     {
         let mut fetcher = Fetcher::new(&store, vec![], vec![], 2).unwrap();
-        let opts = Options {
-            home: env.dir.join("home"),
-            brew: false,
-            macos: false,
-        };
-        apply::apply(&mut fetcher, &profiles, &state, m, &opts).unwrap();
+        apply::apply(&mut fetcher, &profiles, &state, m, opts).unwrap();
     }
     (store, profiles)
+}
+
+fn run(env: &Env, m: &Manifest) -> (Store, Profiles) {
+    run_with(env, m, &options(env))
 }
 
 #[test]
@@ -121,13 +132,35 @@ fn apply_rollback_gc() {
     assert!(!home.join(".config/app/conf").exists());
     assert!(fs::symlink_metadata(home.join("Apps")).is_err());
     assert_eq!(profiles.current(), Some(2));
-    assert_eq!(profiles.rollback().unwrap(), 1);
+    drop(store);
+
+    let (store, profiles) = run(&env, &second);
+    assert_eq!(
+        profiles.current(),
+        Some(2),
+        "identical apply reuses generation"
+    );
+    drop(store);
+
+    let prev = profiles.previous().unwrap();
+    assert_eq!(prev, 1);
+    let mut opts = options(&env);
+    opts.mode = Mode::Reactivate(prev);
+    let old = Manifest::parse(profiles.manifest(prev).unwrap()).unwrap();
+    let (store, profiles) = run_with(&env, &old, &opts);
+    assert_eq!(profiles.current(), Some(1));
+    assert!(
+        home.join(".config/app/conf").exists(),
+        "rollback restores files"
+    );
 
     let stray = StorePath::parse(LIB_A).unwrap();
-    store.put_generated(&stray, "", "unused", false).unwrap();
+    store
+        .put_generated(&stray, "", "unused", "unused", false)
+        .unwrap();
     let live = profiles.prune(1).unwrap();
-    let (removed, kept) = store.gc(&live).unwrap();
-    assert_eq!((removed, kept), (1, 2));
+    let gc = store.gc(&live).unwrap();
+    assert_eq!((gc.removed, gc.kept), (1, 2));
     assert!(!store.present(&stray));
     assert!(store.present(&StorePath::parse(HELLO).unwrap()));
 }
@@ -197,10 +230,73 @@ fn install_rewrites_verifies_and_dedups() {
         fs::metadata(&fb).unwrap().ino()
     );
 
-    let (removed, _) = store.gc(std::slice::from_ref(&b)).unwrap();
-    assert_eq!(removed, 1);
+    assert_eq!(store.gc(std::slice::from_ref(&b)).unwrap().removed, 1);
     assert_eq!(
         fs::read_to_string(&fb).unwrap(),
         format!("prefix={}/x shared payload", env.store)
     );
+}
+
+#[test]
+fn shell_hooks_dry_run_and_uninstall() {
+    let env = Env::new(3);
+    let home = env.dir.join("home");
+    let state = env.dir.join("state");
+    fs::write(home.join(".zshenv"), "mine").unwrap();
+    let m = manifest_with(
+        r#"{ ".zshenv": { "type": "text", "text": "hm" } }"#,
+        &format!(
+            r#"{{ ".zshenv": "PATH=@profile@/bin:/nix/store/{HELLO}/bin", ".zshrc": "unhooked" }}"#
+        ),
+    );
+
+    let mut dry = options(&env);
+    dry.mode = Mode::DryRun;
+    drop(run_with(&env, &m, &dry));
+    assert_eq!(fs::read_to_string(home.join(".zshenv")).unwrap(), "mine");
+    assert!(!state.join("etc").exists());
+    assert!(!state.join("current").exists());
+
+    drop(run(&env, &m));
+    let etc = state.join("etc/zshenv");
+    assert_eq!(
+        fs::read_to_string(home.join(".zshenv")).unwrap(),
+        format!(". '{}'\nhm", etc.display())
+    );
+    assert_eq!(
+        fs::read_to_string(&etc).unwrap(),
+        format!(
+            "PATH={}/bin:{}/{HELLO}/bin",
+            state.join("current").display(),
+            env.store
+        )
+    );
+    assert!(state.join("etc/zshrc").exists());
+    assert!(!home.join(".zshrc").exists());
+
+    apply::uninstall(&state, &home, false).unwrap();
+    assert_eq!(fs::read_to_string(home.join(".zshenv")).unwrap(), "mine");
+    assert!(!state.exists());
+}
+
+#[test]
+fn copy_entries_clone_and_track_source() {
+    let env = Env::new(4);
+    let home = env.dir.join("home");
+    let m = manifest(r#"{ "Apps": { "type": "copy", "target": "@profile@/bin" } }"#);
+    drop(run(&env, &m));
+    let copied = home.join("Apps/hello");
+    assert!(!fs::symlink_metadata(&copied).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "echo hi");
+    let before = fs::metadata(&copied).unwrap().ino();
+
+    drop(run(&env, &m));
+    assert_eq!(
+        fs::metadata(&copied).unwrap().ino(),
+        before,
+        "unchanged copy is kept"
+    );
+
+    drop(run(&env, &manifest("{}")));
+    assert!(fs::symlink_metadata(home.join("Apps")).is_err());
 }

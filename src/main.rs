@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -68,18 +68,24 @@ enum Cmd {
         #[arg(last = true)]
         nix_args: Vec<String>,
     },
-    /// Switch to a manifest: packages, home files, agents, defaults, fonts, Homebrew.
+    /// Switch to a configuration: packages, home files, shell, agents, defaults, fonts, Homebrew.
     Apply {
+        /// Show what would change without changing anything.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
         /// Write the Brewfile without running brew bundle.
         #[arg(long)]
         no_brew: bool,
         /// Home directory to manage [default: $HOME].
         #[arg(long, env = "OPTSTORE_HOME")]
         home: Option<PathBuf>,
-        /// Manifest JSON file, or - for stdin.
-        manifest: PathBuf,
+        /// FLAKE#HOST to evaluate, a manifest JSON file, or - for stdin.
+        target: String,
+        /// Extra arguments for nix eval, after --.
+        #[arg(last = true)]
+        nix_args: Vec<String>,
     },
-    /// Point the profile at the previous generation.
+    /// Re-activate the previous generation, including its files and agents.
     Rollback,
     /// Drop old generations and delete unreachable store paths.
     Gc {
@@ -87,6 +93,8 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         keep: usize,
     },
+    /// Remove all managed files, agents, fonts, state and store contents.
+    Uninstall,
 }
 
 struct Ctx {
@@ -139,40 +147,81 @@ fn main() -> Result<()> {
     let open = || Store::open(&cli.store);
 
     match cli.cmd {
-        Cmd::Eval { target, nix_args } => eval(&state, &target, &nix_args)?,
+        Cmd::Eval { target, nix_args } => {
+            let store = open()?;
+            print!("{}", eval(&ctx, &store, &state, &target, &nix_args)?);
+        }
         Cmd::Bootstrap { version } => {
             let store = open()?;
             let nix = bootstrap(&mut ctx.default_fetcher(&store)?, &state, &version)?;
             println!("{}", nix.display());
         }
         Cmd::Apply {
+            dry_run,
             no_brew,
             home: home_dir,
-            manifest,
+            target,
+            nix_args,
         } => {
             let store = open()?;
-            let manifest = apply::Manifest::load(&manifest)?;
-            let opts = apply::Options {
-                home: match home_dir {
-                    Some(h) => h,
-                    None => home()?,
-                },
-                brew: !no_brew,
-                macos: cfg!(target_os = "macos"),
+            let manifest = if target == "-" || Path::new(&target).is_file() {
+                apply::Manifest::load(Path::new(&target))?
+            } else if target.contains('#') {
+                apply::Manifest::parse(eval(&ctx, &store, &state, &target, &nix_args)?)?
+            } else {
+                bail!("{target}: not a manifest file or FLAKE#HOST");
             };
+            let mut opts = apply::Options::new(match home_dir {
+                Some(h) => h,
+                None => home()?,
+            });
+            opts.brew = !no_brew;
+            if dry_run {
+                opts.mode = apply::Mode::DryRun;
+            }
             let mut fetcher = ctx.fetcher(&store, &manifest.caches, &manifest.keys)?;
-            let profiles = Profiles::open(&state)?;
-            apply::apply(&mut fetcher, &profiles, &state, &manifest, &opts)?;
+            apply::apply(
+                &mut fetcher,
+                &Profiles::open(&state)?,
+                &state,
+                &manifest,
+                &opts,
+            )?;
         }
         Cmd::Rollback => {
-            let _lock = open()?;
-            eprintln!("now at generation {}", Profiles::open(&state)?.rollback()?);
+            let store = open()?;
+            let profiles = Profiles::open(&state)?;
+            let prev = profiles.previous()?;
+            if let Some(raw) = profiles.manifest(prev) {
+                let manifest = apply::Manifest::parse(raw)?;
+                let mut opts = apply::Options::new(home()?);
+                opts.mode = apply::Mode::Reactivate(prev);
+                let mut fetcher = ctx.fetcher(&store, &manifest.caches, &manifest.keys)?;
+                apply::apply(&mut fetcher, &profiles, &state, &manifest, &opts)?;
+            } else {
+                profiles.activate(prev)?;
+                eprintln!("now at generation {prev}; it has no manifest, so only packages changed");
+            }
         }
         Cmd::Gc { keep } => {
             let store = open()?;
-            let live = Profiles::open(&state)?.prune(keep)?;
-            let (removed, kept) = store.gc(&live)?;
-            eprintln!("gc: removed {removed} paths, kept {kept}");
+            let mut live = Profiles::open(&state)?.prune(keep)?;
+            if let Ok(nix) = fs::read_link(state.join("nix")) {
+                live.push(store.parse(&nix.to_string_lossy())?);
+            }
+            let gc = store.gc(&live)?;
+            eprintln!("gc: removed {} paths, kept {}", gc.removed, gc.kept);
+        }
+        Cmd::Uninstall => {
+            apply::uninstall(&state, &home()?, cfg!(target_os = "macos"))?;
+            let store = open()?;
+            let removed = store.clear()?;
+            eprintln!("store: {removed} paths removed");
+            drop(store);
+            eprintln!(
+                "to remove the store directory itself: sudo rm -rf {}",
+                cli.store
+            );
         }
     }
     Ok(())
@@ -210,17 +259,47 @@ fn bootstrap(fetcher: &mut Fetcher, state: &Path, version: &str) -> Result<PathB
     Ok(link.join("bin/nix"))
 }
 
-fn eval(state: &Path, target: &str, extra: &[String]) -> Result<()> {
-    let (flake, host) = target.rsplit_once('#').context("eval FLAKE#HOST")?;
-    let nix = state.join("nix/bin/nix");
+/// CA bundle for Nix on macOS: the system roots plus those MDM installs in the System keychain.
+fn ca_bundle(state: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let base = fs::read("/etc/ssl/cert.pem").ok()?;
+    let mut pem = base;
+    if let Ok(out) = Command::new("/usr/bin/security")
+        .args([
+            "find-certificate",
+            "-a",
+            "-p",
+            "/Library/Keychains/System.keychain",
+        ])
+        .output()
+        && out.status.success()
+    {
+        pem.extend_from_slice(&out.stdout);
+    }
+    let path = state.join("ca.pem");
+    if fs::read(&path).ok().as_ref() != Some(&pem) {
+        fs::create_dir_all(state).ok()?;
+        fs::write(&path, &pem).ok()?;
+    }
+    Some(path)
+}
+
+/// Evaluates the manifest of `FLAKE#HOST`, bootstrapping Nix first if needed.
+fn eval(ctx: &Ctx, store: &Store, state: &Path, target: &str, extra: &[String]) -> Result<String> {
+    let (flake, host) = target.rsplit_once('#').context("expected FLAKE#HOST")?;
+    let mut nix = state.join("nix/bin/nix");
     if !nix.exists() {
-        bail!("{} missing; run optstore bootstrap first", nix.display());
+        nix = bootstrap(&mut ctx.default_fetcher(store)?, state, NIX_VERSION)?;
     }
     let mut cmd = Command::new(&nix);
-    if env::var_os("NIX_SSL_CERT_FILE").is_none() && Path::new("/etc/ssl/cert.pem").exists() {
-        cmd.env("NIX_SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    if env::var_os("NIX_SSL_CERT_FILE").is_none()
+        && let Some(ca) = ca_bundle(state)
+    {
+        cmd.env("NIX_SSL_CERT_FILE", ca);
     }
-    let status = cmd
+    let out = cmd
         .args([
             "--extra-experimental-features",
             "nix-command flakes",
@@ -230,12 +309,13 @@ fn eval(state: &Path, target: &str, extra: &[String]) -> Result<()> {
         .args(["--store", "dummy://?read-only=false&store=/nix/store"])
         .args(["--option", "substituters", ""])
         .arg(format!(
-            "{flake}#darwinConfigurations.{host}.config.optstore.manifest"
+            "{flake}#darwinConfigurations.\"{host}\".config.optstore.manifest"
         ))
         .args(extra)
-        .status()?;
-    if !status.success() {
-        bail!("nix eval failed: {status}");
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !out.status.success() {
+        bail!("nix eval failed: {}", out.status);
     }
-    Ok(())
+    Ok(String::from_utf8(out.stdout)?)
 }

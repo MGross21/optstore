@@ -53,7 +53,7 @@ impl Store {
         let meta = Path::new(root).join(".optstore");
         for dir in ["refs", "links"] {
             fs::create_dir_all(meta.join(dir)).with_context(|| {
-                format!("creating {root} (needs: sudo mkdir {root} && sudo chown $USER {root})")
+                format!("creating {root} (needs: sudo install -d -o \"$USER\" {root})")
             })?;
         }
         let lock = File::create(meta.join("lock"))?;
@@ -126,11 +126,13 @@ impl Store {
         Ok(())
     }
 
+    /// Writes `rendered` as the output of `p`; references are scanned from the original `text`.
     pub fn put_generated(
         &self,
         p: &StorePath,
         destination: &str,
         text: &str,
+        rendered: &str,
         executable: bool,
     ) -> Result<bool> {
         if self.present(p) {
@@ -144,7 +146,7 @@ impl Store {
             fs::create_dir_all(f.parent().context("destination parent")?)?;
             f
         };
-        fs::write(&file, self.rewrite(text))?;
+        fs::write(&file, rendered)?;
         fs::set_permissions(
             &file,
             fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
@@ -219,6 +221,18 @@ impl Store {
         Ok(saved)
     }
 
+    /// Deletes every store path and all bookkeeping; returns how many paths were removed.
+    pub fn clear(&self) -> Result<usize> {
+        let mut removed = 0;
+        for e in fs::read_dir(&self.root)? {
+            let path = e?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            removed += usize::from(StorePath::parse(&name).is_ok());
+            remove_tree(&path)?;
+        }
+        Ok(removed)
+    }
+
     pub fn closure(&self, roots: &[StorePath]) -> Result<HashSet<StorePath>> {
         let mut seen = HashSet::new();
         let mut stack = roots.to_vec();
@@ -232,7 +246,7 @@ impl Store {
     }
 
     /// Deletes store paths outside the closure of `live_roots`, then unshared dedup links.
-    pub fn gc(&self, live_roots: &[StorePath]) -> Result<(usize, usize)> {
+    pub fn gc(&self, live_roots: &[StorePath]) -> Result<GcStats> {
         let live = self.closure(live_roots)?;
         let (mut removed, mut kept) = (0, 0);
         for e in fs::read_dir(&self.root)? {
@@ -258,8 +272,19 @@ impl Store {
                 fs::remove_file(e.path())?;
             }
         }
-        Ok((removed, kept))
+        Ok(GcStats { removed, kept })
     }
+}
+
+pub struct Plan {
+    pub paths: usize,
+    pub nar_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GcStats {
+    pub removed: usize,
+    pub kept: usize,
 }
 
 pub struct Fetcher<'a> {
@@ -406,6 +431,15 @@ impl<'a> Fetcher<'a> {
             level = next;
         }
         Ok((kept_roots, missing))
+    }
+
+    /// What `fetch` would download.
+    pub fn plan(&self, roots: &[StorePath]) -> Result<Plan> {
+        let (_, missing) = self.resolve(roots, true)?;
+        Ok(Plan {
+            paths: missing.len(),
+            nar_bytes: missing.values().map(|f| f.info.nar_size).sum(),
+        })
     }
 
     /// Fetches the closures of `roots`; returns the roots now present.

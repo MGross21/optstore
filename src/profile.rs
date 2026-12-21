@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::path::StorePath;
 use crate::store::Store;
@@ -18,6 +18,24 @@ pub struct Conflicts {
 pub struct Generation {
     pub number: u32,
     pub conflicts: Conflicts,
+    /// The current generation already had these roots and manifest.
+    pub reused: bool,
+}
+
+impl Generation {
+    pub fn report(&self, packages: usize) {
+        if self.reused {
+            eprintln!("generation {}: unchanged", self.number);
+            return;
+        }
+        eprintln!(
+            "generation {}: {packages} packages, {} conflicting files (first wins)",
+            self.number, self.conflicts.total
+        );
+        if !self.conflicts.bin.is_empty() {
+            eprintln!("shadowed commands: {}", self.conflicts.bin.join(" "));
+        }
+    }
 }
 
 pub struct Profiles {
@@ -57,6 +75,20 @@ impl Profiles {
         self.dir.join("gens").join(format!("{n}.roots"))
     }
 
+    fn manifest_file(&self, n: u32) -> PathBuf {
+        self.dir.join("gens").join(format!("{n}.json"))
+    }
+
+    /// Manifest a generation was applied from, if recorded.
+    pub fn manifest(&self, n: u32) -> Option<String> {
+        fs::read_to_string(self.manifest_file(n)).ok()
+    }
+
+    pub fn activate(&self, n: u32) -> Result<()> {
+        ensure!(self.generations()?.contains(&n), "no generation {n}");
+        self.set_current(n)
+    }
+
     fn set_current(&self, n: u32) -> Result<()> {
         let tmp = self.dir.join(".current-tmp");
         let _ = fs::remove_file(&tmp);
@@ -71,7 +103,24 @@ impl Profiles {
         store: &Store,
         roots: &[StorePath],
         also_live: &[StorePath],
+        manifest: &str,
     ) -> Result<Generation> {
+        let live: Vec<&str> = roots
+            .iter()
+            .chain(also_live)
+            .map(StorePath::as_str)
+            .collect();
+        let live = live.join("\n");
+        if let Some(cur) = self.current()
+            && fs::read_to_string(self.roots_file(cur)).is_ok_and(|r| r == live)
+            && self.manifest(cur).is_some_and(|m| m == manifest)
+        {
+            return Ok(Generation {
+                number: cur,
+                conflicts: Conflicts::default(),
+                reused: true,
+            });
+        }
         let number = self.generations()?.last().map_or(1, |g| g + 1);
         let gen_dir = self.dir.join("gens").join(number.to_string());
         fs::create_dir(&gen_dir)?;
@@ -83,22 +132,21 @@ impl Profiles {
                     .with_context(|| format!("linking {r}"))?;
             }
         }
-        let live: Vec<&str> = roots
-            .iter()
-            .chain(also_live)
-            .map(StorePath::as_str)
-            .collect();
-        fs::write(self.roots_file(number), live.join("\n"))?;
+        fs::write(self.roots_file(number), live)?;
+        fs::write(self.manifest_file(number), manifest)?;
         self.set_current(number)?;
-        Ok(Generation { number, conflicts })
+        Ok(Generation {
+            number,
+            conflicts,
+            reused: false,
+        })
     }
 
-    pub fn rollback(&self) -> Result<u32> {
+    pub fn previous(&self) -> Result<u32> {
         let cur = self.current().context("no current generation")?;
         let Some(prev) = self.generations()?.into_iter().rfind(|&g| g < cur) else {
             bail!("no generation before {cur}");
         };
-        self.set_current(prev)?;
         Ok(prev)
     }
 
@@ -112,6 +160,7 @@ impl Profiles {
             if i < cutoff && Some(g) != cur {
                 remove_links(&self.dir.join("gens").join(g.to_string()))?;
                 fs::remove_file(self.roots_file(g))?;
+                let _ = fs::remove_file(self.manifest_file(g));
             } else {
                 for line in fs::read_to_string(self.roots_file(g))?.lines() {
                     live.push(StorePath::parse(line)?);
