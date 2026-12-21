@@ -8,7 +8,7 @@
 
 Run a nix-darwin and home-manager configuration on macOS without `/nix`, a daemon or a mounted volume.
 
-Packages come from binary caches, verified, relocated to `/opt/store` and re-signed. Nothing is built on the Mac.
+Packages come from binary caches, verified, relocated to `/opt/store` and re-signed. Nothing is built on the Mac and nothing runs as root after install.
 
 ## Quick start
 
@@ -18,8 +18,10 @@ inputs.optstore.url = "github:MGross21/optstore";
 ```
 
 ```sh
-sudo mkdir -p /opt/store /usr/local/bin && sudo chown "$USER" /opt/store
-curl -fsSL https://github.com/MGross21/optstore/releases/latest/download/optstore-aarch64-darwin.tar.gz | sudo tar xz -C /usr/local/bin
-optstore bootstrap
-optstore eval ~/dotfiles#HOST | optstore apply -
+curl -fsSLO https://github.com/MGross21/optstore/releases/latest/download/optstore.pkg
+sudo installer -pkg optstore.pkg -target /
+optstore apply --dry-run ~/dotfiles#HOST
+optstore apply ~/dotfiles#HOST
 ```
+
+`optstore --help` covers `rollback`, `gc` and `uninstall`.
