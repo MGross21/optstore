@@ -29,9 +29,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -W clippy::pedantic
       - run: cargo test --locked
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
 
   nix:
     runs-on: ubuntu-latest
@@ -39,16 +43,34 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ github.token }}
       - run: nix flake check
-      - run: nix run nixpkgs#nixfmt -- --check flake.nix nix/module.nix tests/flake.nix
+      - name: Lint
+        run: |
+          nix run nixpkgs#nixfmt -- --check flake.nix nix/module.nix tests/flake.nix
+          nix run nixpkgs#deadnix -- --fail flake.nix nix/module.nix tests/flake.nix
+          nix run nixpkgs#statix -- check .
+      - name: Manifest of the example
+        run: |
+          nix eval --impure --json ./tests#darwinConfigurations.example.config.optstore.manifest >manifest.json
+          jq -e '
+            .unresolved == [] and .unsupported == []
+            and (.files | has(".config/example/nested/extra.vim"))
+            and (.shell | has(".zshenv"))
+            and any(.generated[]; .text | test("OPTSTORE_EXAMPLE"))
+            and ([.. | strings | select(test("/run/current-system|/etc/profiles/per-user"))] == [])
+          ' manifest.json
 
   e2e:
     runs-on: macos-26
     timeout-minutes: 60
     env:
       OPTSTORE_STORE: /opt/store
+      NIX_CONFIG: access-tokens = github.com=${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
 
       - name: Machine has no Nix
         run: |
@@ -59,29 +81,31 @@ jobs:
         run: |
           cargo build --release --locked
           echo "$PWD/target/release" >>"$GITHUB_PATH"
+          sudo install -d -o "$USER" /opt/store
 
-      - name: Bootstrap and evaluate
-        env:
-          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
-        run: |
-          sudo mkdir /opt/store && sudo chown "$USER" /opt/store
-          optstore bootstrap
-          optstore eval ./tests#example -- --impure >manifest.json
-
-      - name: Apply
+      - name: Dry run changes nothing
         run: |
           echo "pre-existing" >~/.zshrc
-          optstore apply manifest.json
+          optstore apply --dry-run ./tests#example -- --impure
+          [ "$(cat ~/.zshrc)" = pre-existing ]
+          [ ! -e ~/.local/state/optstore/current ]
+
+      - name: Apply
+        run: optstore apply ./tests#example -- --impure
 
       - name: Verify
         run: |
           prof="$HOME/.local/state/optstore/current"
           # shellcheck disable=SC2016
-          env -i HOME="$HOME" USER="$USER" TERM=xterm-256color PATH="$prof/bin:/usr/bin:/bin" \
-            "$prof/bin/zsh" -i -c 'command -v rg starship git lazygit fastfetch' </dev/null 2>zsh.err
+          env -i HOME="$HOME" USER="$USER" TERM=xterm-256color PATH=/usr/bin:/bin \
+            /bin/zsh -l -i -c 'echo "$OPTSTORE_EXAMPLE"; whence -p rg starship git lazygit fastfetch' </dev/null >zsh.out 2>zsh.err
+          cat zsh.out
+          [ "$(head -1 zsh.out)" = 1 ]
+          [ "$(grep -c "^$prof/bin/" zsh.out)" -eq 5 ]
           if grep -qiE 'not found|no such file' zsh.err; then cat zsh.err; exit 1; fi
           [ "$(cat ~/.zshrc.optstore-backup)" = pre-existing ]
           [ "$("$prof/bin/git" config --file ~/.config/git/config user.email)" = example@example.com ]
+          [ "$(cat ~/.config/example/nested/extra.vim)" = "syntax on" ]
           [ "$(defaults read -g AppleInterfaceStyle)" = Dark ]
           [ "$(find ~/Library/Fonts/optstore -type f | wc -l)" -gt 0 ]
           [ -L ~/Applications/"Home Manager Apps" ]
@@ -92,12 +116,21 @@ jobs:
           dangling=0
           while read -r p; do
             [ -e "$p" ] || { echo "dangling $p"; dangling=$((dangling + 1)); }
-          done < <(grep -rhoE '/opt/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+' ~/.config ~/.zshrc ~/.zshenv ~/Library/LaunchAgents | sort -u)
+          done < <(grep -rhoE '/opt/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+' ~/.config ~/.zshrc ~/.zshenv ~/.local/state/optstore/etc ~/Library/LaunchAgents | sort -u)
           [ "$dangling" -eq 0 ]
-          if grep -rl /nix/store ~/.config ~/.zshrc ~/.zshenv ~/Library/LaunchAgents; then exit 1; fi
+          if grep -rl /nix/store ~/.config ~/.zshrc ~/.zshenv ~/.local/state/optstore/etc ~/Library/LaunchAgents; then exit 1; fi
 
-      - name: Reapply, rollback, gc
+      - name: Reapply, rollback, gc, uninstall
         run: |
-          optstore apply --no-brew manifest.json
+          optstore apply --no-brew ./tests#example -- --impure 2>&1 | tee reapply.log
+          grep -q 'unchanged' reapply.log
+          OPTSTORE_EXAMPLE=2 optstore apply --no-brew ./tests#example -- --impure
+          grep -q OPTSTORE_EXAMPLE=\"2\" /opt/store/*-set-environment
           optstore rollback
+          # shellcheck disable=SC2016
+          [ "$(env -i HOME="$HOME" PATH=/usr/bin:/bin /bin/zsh -c 'echo $OPTSTORE_EXAMPLE')" = 1 ]
           optstore gc --keep 1
+          optstore uninstall
+          [ "$(cat ~/.zshrc)" = pre-existing ]
+          [ ! -e ~/.local/state/optstore ]
+          [ -z "$(ls -A /opt/store)" ]
