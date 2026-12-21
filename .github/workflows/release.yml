@@ -3,44 +3,73 @@ name: release
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
 
 permissions:
   contents: read
 
 jobs:
   build:
-    strategy:
-      matrix:
-        include:
-          - runner: macos-26
-            target: aarch64-darwin
-          - runner: macos-15-intel
-            target: x86_64-darwin
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$GITHUB_REF_NAME" ]
+
       - run: cargo build --release --locked
+
       - name: Package
         run: |
-          name="optstore-${{ matrix.target }}"
-          tar -C target/release -czf "$name.tar.gz" optstore
-          shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tar -C target/release -czf optstore-aarch64-darwin.tar.gz optstore
+          install -d pkgroot/usr/local/bin
+          install -m 755 target/release/optstore pkgroot/usr/local/bin/
+          pkgbuild --root pkgroot --scripts packaging/scripts \
+            --identifier io.github.mgross21.optstore --version "$version" \
+            --install-location / optstore.pkg
+          shasum -a 256 optstore-aarch64-darwin.tar.gz optstore.pkg >SHA256SUMS
+
+      - name: Package installs
+        run: |
+          sudo installer -pkg optstore.pkg -target /
+          /usr/local/bin/optstore --version
+          [ "$(stat -f %Su /opt/store)" = "$USER" ]
+
       - uses: actions/upload-artifact@v7
         with:
-          name: optstore-${{ matrix.target }}
-          path: optstore-${{ matrix.target }}.tar.gz*
+          name: release
+          path: |
+            optstore-aarch64-darwin.tar.gz
+            optstore.pkg
+            SHA256SUMS
 
   release:
+    if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
+          name: release
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            optstore-aarch64-darwin.tar.gz
+            optstore.pkg
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes optstore-*
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes optstore-aarch64-darwin.tar.gz optstore.pkg SHA256SUMS

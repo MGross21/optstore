@@ -1,5 +1,5 @@
 {
-  description = "Install Nix-built environments on macOS without /nix: relocate binary-cache closures to /opt/store";
+  description = "Run a nix-darwin and home-manager configuration on macOS without /nix, a daemon or a mounted volume";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -9,7 +9,6 @@
       inherit (nixpkgs) lib;
       systems = [
         "aarch64-darwin"
-        "x86_64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];
@@ -19,7 +18,7 @@
       darwinModules.default = ./nix/module.nix;
 
       packages = forAllSystems (pkgs: {
-        default = pkgs.rustPlatform.buildRustPackage (finalAttrs: {
+        default = pkgs.rustPlatform.buildRustPackage {
           pname = "optstore";
           version = (lib.importTOML ./Cargo.toml).package.version;
           src = lib.fileset.toSource {
@@ -38,11 +37,11 @@
             pkgs.zstd
           ];
           meta = {
-            description = "Relocate Nix binary-cache closures to a same-length prefix and activate them without Nix";
+            description = "Run a nix-darwin and home-manager configuration on macOS without /nix";
             mainProgram = "optstore";
             platforms = lib.platforms.unix;
           };
-        });
+        };
       });
 
       checks = forAllSystems (pkgs: {

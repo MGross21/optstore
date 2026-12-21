@@ -1,0 +1,6 @@
+#!/bin/sh
+user=$(stat -f %Su /dev/console)
+if [ -n "$user" ] && [ "$user" != root ] && [ ! -e /opt/store ]; then
+  install -d -o "$user" -g staff -m 755 /opt/store
+fi
+exit 0
